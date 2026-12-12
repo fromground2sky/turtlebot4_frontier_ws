@@ -37,6 +37,7 @@ WORLD_SYSTEMS = {
     'gz-sim-user-commands-system': 'gz::sim::systems::UserCommands',
     'gz-sim-scene-broadcaster-system': 'gz::sim::systems::SceneBroadcaster',
     'gz-sim-contact-system': 'gz::sim::systems::Contact',
+    'gz-sim-imu-system': 'gz::sim::systems::Imu',
 }
 WORLD_EXTENSIONS = ('', '.world', '.sdf')
 
@@ -118,6 +119,10 @@ def launch_gazebo(context):
         # launch itself does not, so Gazebo would keep running. Send the SIGINT here.
         subprocess.run(['pkill', '-INT', '-f', 'gz sim ' + re.escape(gz_args)], check=False)
 
+    # The Create 3 IMU publishes only with the Imu world system (WORLD_SYSTEMS), and the TB4
+    # bridges don't forward it, so bridge it to /imu here (custom worlds only).
+    imu_gz = f'/world/{world_name}/model/turtlebot4/link/imu_link/sensor/imu/imu'
+
     return [
         RegisterEventHandler(OnShutdown(on_shutdown=stop_gazebo)),
         # the bridge in turtlebot4_spawn reads 'world' to build /world/<name>/... topics
@@ -132,6 +137,9 @@ def launch_gazebo(context):
                 ('gz_args', gz_args)]),
         Node(package='ros_gz_bridge', executable='parameter_bridge', name='clock_bridge',
              arguments=['/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock'], output='screen'),
+        Node(package='ros_gz_bridge', executable='parameter_bridge', name='imu_bridge',
+             arguments=[f'{imu_gz}@sensor_msgs/msg/Imu[gz.msgs.IMU'],
+             remappings=[(imu_gz, '/imu')], output='screen'),
         # robot, dock, bridges, SLAM and Nav2 (all with use_sim_time)
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(

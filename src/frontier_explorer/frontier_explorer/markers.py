@@ -4,7 +4,8 @@ RViz markers for the explorer (published on /explorer/markers).
 Namespaces, so each layer can be switched on and off in the RViz MarkerArray display:
   frontiers   frontier cells; cyan = candidate, grey = unreachable or blacklisted
   candidates  goal point of each candidate frontier (yellow spheres)
-  goal        the goal Nav2 is driving to (magenta = frontier, green = home) + label
+  goal        the goal Nav2 is driving to (magenta = frontier, green = home,
+              orange = garage) + label
 """
 
 from geometry_msgs.msg import Point
@@ -15,7 +16,8 @@ CANDIDATE = ColorRGBA(r=0.0, g=0.9, b=1.0, a=0.9)
 REJECTED = ColorRGBA(r=0.6, g=0.6, b=0.6, a=0.6)
 CANDIDATE_GOAL = ColorRGBA(r=1.0, g=0.85, b=0.0, a=0.9)
 GOAL_COLORS = {'frontier': ColorRGBA(r=1.0, g=0.0, b=1.0, a=0.9),
-               'home': ColorRGBA(r=0.0, g=1.0, b=0.2, a=0.9)}
+               'home': ColorRGBA(r=0.0, g=1.0, b=0.2, a=0.9),
+               'garage': ColorRGBA(r=1.0, g=0.5, b=0.0, a=0.9)}
 WHITE = ColorRGBA(r=1.0, g=1.0, b=1.0, a=1.0)
 
 

@@ -14,12 +14,14 @@ import tty
 
 from action_msgs.msg import GoalStatus
 from frontier_explorer.map_image import save_map_png
-from frontier_explorer.markers import clear_goal_markers, frontier_markers, goal_markers
+from frontier_explorer.markers import (
+    clear_goal_markers, frontier_markers, goal_markers)
+from frontier_explorer.stuck import ProgressWatchdog
 from frontier_explorer.wave_front import (
-    costmap_blocked_mask, frontier_gain, frontier_scores, OccupancyGridMap, RobotState,
-    WavefrontDetector)
-# TurtleBot 4 native action and status for undocking
-from irobot_create_msgs.action import Undock
+    costmap_blocked_mask, frontier_gain, frontier_mask, frontier_scores, OccupancyGridMap,
+    RobotState, WavefrontDetector)
+# TurtleBot 4 (Create 3) native actions and status for docking / undocking
+from irobot_create_msgs.action import Dock, Undock
 from irobot_create_msgs.msg import DockStatus
 from nav2_msgs.action import ComputePathToPose, NavigateToPose
 from nav_msgs.msg import OccupancyGrid
@@ -32,9 +34,15 @@ from rclpy.parameter import Parameter
 from rclpy.parameter_client import AsyncParameterClient
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
+from scipy import ndimage
 from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import MarkerArray
+
+
+def yaw_from_quaternion(q):
+    """Return the yaw (rad) of a geometry_msgs Quaternion."""
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
 
 def path_length(path):
@@ -46,11 +54,13 @@ def path_length(path):
 class State(Enum):
     """Exploration phase; exactly one is active at a time."""
 
-    WAITING_START = 'waiting_start'    # node is up, waiting for D (or no TTY)
+    WAITING_UNDOCK = 'waiting_undock'  # Nav2 is up; starts once /dock_status says undocked
     IDLE = 'idle'                      # no goal: the next /map selects a frontier
     CHECKING_PATH = 'checking_path'    # asking the Nav2 planner which candidate is reachable
     NAVIGATING = 'navigating'          # a frontier goal is sent / active
+    ASKING = 'asking'                  # goal was stuck: robot stopped, waiting for R / N
     RETURNING_HOME = 'returning_home'  # no frontiers left, driving to the start pose
+    RETURNING_GARAGE = 'returning_garage'  # G: driving to the garage pose, then docking
     PAUSED = 'paused'                  # SPACE: goal cancelled, nothing is selected
     DONE = 'done'                      # mission finished, node only idles
 
@@ -65,6 +75,10 @@ class FrontierExplorerNode(Node):
     YAW_GOAL_TOL = math.pi    # rad - orientation at a frontier doesn't matter
     MAX_REPEAT_GOALS = 2      # a frontier reached this many times but still open is skipped
     BLACKLIST_RADIUS = 0.30   # m - skip frontiers near goals that already failed
+    # G (garage): tighter tolerance than for frontiers, so the Create 3 dock action starts
+    # from about the pose where the robot left the dock (facing the same way)
+    GARAGE_XY_TOL = 0.15      # m
+    GARAGE_YAW_TOL = 0.35     # rad (~20 deg)
 
     # Goal visibility (LiDAR line of sight)
     VISIBILITY_FOV_DEG = 180.0  # default of the 'visibility_fov_deg' ROS parameter
@@ -100,6 +114,18 @@ class FrontierExplorerNode(Node):
 
     NAV_LOG_PERIOD = 10.0     # s (wall clock) between [NAV] progress lines
 
+    # Stuck goals (e.g. a glass door: the LiDAR sees through it, SLAM marks the space
+    # behind it free, and Nav2 keeps running recoveries in front of it). A frontier goal
+    # is stuck after STUCK_MAX_RECOVERIES Nav2 recoveries, or when the robot moved less
+    # than STUCK_MIN_MOVE within STUCK_WINDOW (wall clock). Values still to be tuned.
+    STUCK_MAX_RECOVERIES = 1      # glass door run: 1 fired at the door, 3 only 25 s later
+    STUCK_MIN_MOVE = 0.30         # m
+    STUCK_WINDOW = 20.0           # s
+    STUCK_BLACKLIST_RADIUS = 1.0  # m - larger than BLACKLIST_RADIUS: skip the whole area
+    # The robot never decides on its own while a terminal is attached: it waits for R / N
+    # as long as it takes, and repeats the question this often so it isn't lost in the log.
+    STUCK_REMINDER_PERIOD = 30.0  # s
+
     MAP_IMAGE_DIR = './frontier_maps'  # PNGs are saved here with a timestamp
 
     # Candidate parameter names per controller plugin (first match wins).
@@ -130,6 +156,7 @@ class FrontierExplorerNode(Node):
             self, NavigateToPose, 'navigate_to_pose')
         self.planner_client = ActionClient(self, ComputePathToPose, 'compute_path_to_pose')
         self.undock_client = ActionClient(self, Undock, '/undock')
+        self.dock_client = ActionClient(self, Dock, '/dock')
         self.param_client = AsyncParameterClient(self, '/controller_server')
         self.smoother_param_client = AsyncParameterClient(self, '/velocity_smoother')
 
@@ -144,13 +171,20 @@ class FrontierExplorerNode(Node):
         # RViz: frontiers, candidate goals and the current goal (see markers.py)
         self.marker_pub = self.create_publisher(MarkerArray, '/explorer/markers', 1)
 
-        # Exploration phase (see State). R reset goes back to IDLE, not WAITING_START.
-        self.state = State.WAITING_START
+        # Exploration phase (see State). R reset goes back to IDLE, not WAITING_UNDOCK.
+        self.state = State.WAITING_UNDOCK
         self._resume_state = State.IDLE   # where SPACE resumes to (updated by goal results)
 
         # Dock state (not touched by the R reset)
         self.docked = None          # None until the first /dock_status message
         self._undocking = False
+        self._docking = False
+        # Garage = the first robot pose after exploration started (x, y, qz, qw). Unlike
+        # start_pose it survives R, so G always drives back to where the robot left the dock.
+        self.garage_pose = None
+
+        self._watchdog = ProgressWatchdog(
+            self.STUCK_WINDOW, self.STUCK_MIN_MOVE, self.STUCK_MAX_RECOVERIES)
 
         # Initialize state variables
         self._init_exploration_state()
@@ -162,6 +196,7 @@ class FrontierExplorerNode(Node):
         self.nav_client.wait_for_server()
         self.get_logger().info('Nav2 is fully operational!')
 
+        self._goal_tol = (self.XY_GOAL_TOL, self.YAW_GOAL_TOL)   # (xy m, yaw rad)
         self.set_controller_speed()
         self.map_sub = self.create_subscription(
             OccupancyGrid, '/map', self.map_callback, 10)
@@ -177,11 +212,11 @@ class FrontierExplorerNode(Node):
 
         # Print instructions once cleanly via standard output
         self.print_keyboard_instructions()
-
-        if not sys.stdin.isatty():
-            self._set_state(State.IDLE)
-            self.get_logger().warn(
-                'No terminal - the D key is not available, exploring right away.')
+        # Exploration starts by itself in dock_status_callback once the robot is undocked
+        # (scripts/real_robot_up.sh undocks it; U does it by hand). Same without a terminal.
+        self.get_logger().info(
+            '[START] Waiting for /dock_status - exploration starts as soon as the robot '
+            'is undocked.')
 
         # Start the keyboard listener thread
         self._key_queue = queue.Queue()
@@ -203,8 +238,11 @@ class FrontierExplorerNode(Node):
         self._check_rank = 0
         self._unreachable_rounds = 0
 
+        self.stuck_goals = []             # (x, y) skipped with N/W: STUCK_BLACKLIST_RADIUS
+        self._ask = None                  # pending [STUCK] question (see _on_stuck)
+
         self.current_goal = None
-        self.current_goal_kind = None     # 'frontier' or 'home'
+        self.current_goal_kind = None     # 'frontier', 'home' or 'garage'
         self.current_goal_handle = None
         self._manual_cancel_requested = False
 
@@ -219,19 +257,40 @@ class FrontierExplorerNode(Node):
 
     def _set_state(self, new_state):
         if new_state != self.state:
-            # the short planner-check phase on every goal is debug only
-            log = (self.get_logger().debug if State.CHECKING_PATH in (self.state, new_state)
-                   else self.get_logger().info)
-            log(f'[STATE] {self.state.value} -> {new_state.value}')
+            msg = f'[STATE] {self.state.value} -> {new_state.value}'
+            # the short planner-check phase on every goal is debug only. Two separate
+            # calls on purpose: rclpy refuses one call site logging at two severities.
+            if State.CHECKING_PATH in (self.state, new_state):
+                self.get_logger().debug(msg)
+            else:
+                self.get_logger().info(msg)
             self.state = new_state
 
-    def _finish_goal(self, next_state):
-        """Clear the current goal and move on; while paused, only remember where to resume."""
+    def _clear_goal(self):
+        """Forget the current goal (fields and RViz goal marker)."""
         self.marker_pub.publish(clear_goal_markers())
         self.current_goal = None
         self.current_goal_kind = None
         self.current_goal_handle = None
         self._manual_cancel_requested = False
+
+    def _drop_goal(self):
+        """
+        Cancel the current Nav2 goal and forget it, without waiting for its result.
+
+        _goal_id is bumped first, so the cancelled goal's result is ignored as stale, and a
+        goal whose response has not arrived yet is cancelled in goal_response_callback.
+        The caller decides the next state.
+        """
+        handle = self.current_goal_handle
+        self._goal_id += 1
+        if handle is not None:
+            handle.cancel_goal_async()
+        self._clear_goal()
+
+    def _finish_goal(self, next_state):
+        """Clear the current goal and move on; while paused, only remember where to resume."""
+        self._clear_goal()
         if self.state == State.PAUSED:
             self._resume_state = next_state
         else:
@@ -258,13 +317,18 @@ class FrontierExplorerNode(Node):
             '\n=========================================================\n'
             '🤖 FRONTIER EXPLORATION COMMANDER\n'
             '---------------------------------------------------------\n'
-            ' [  D  ] : Undock the robot and START exploration\n'
+            ' Exploration starts by itself once the robot is undocked.\n'
             ' [SPACE] : Pause / Resume exploration\n'
             ' [  W  ] : Increase speed by 10%\n'
             ' [  S  ] : Decrease speed by 10%\n'
-            ' [  U  ] : Undock only (does not start exploration)\n'
+            ' [  N  ] : Skip the current goal (blacklist its area, take the next)\n'
+            ' [  G  ] : Go to the garage (where exploration started) and dock\n'
+            ' [  U  ] : Undock (exploration then starts by itself)\n'
             ' [  R  ] : Reset exploration algorithm from beginning\n'
             ' [  M  ] : Save a map image now (map, robot, trajectory)\n'
+            '---------------------------------------------------------\n'
+            ' After a [STUCK] question (the robot waits until you answer):\n'
+            '   R = keep trying to reach the goal,  N = next goal\n'
             '========================================================='
         )
         sys.stdout.write(banner + '\n')
@@ -292,14 +356,19 @@ class FrontierExplorerNode(Node):
         """Handle queued keys on the executor thread (state is never touched from two threads)."""
         while not self._key_queue.empty():
             key = self._key_queue.get_nowait().lower()
-            if key == 'd':
-                self.start_exploration()
+            # while a [STUCK] question is open, R / N answer it (R is not "reset" there)
+            if self.state == State.ASKING and key in ('n', 'r'):
+                self._answer_stuck(key)
             elif key == ' ':
                 self.toggle_pause()
             elif key == 'w':
                 self.adjust_speed(1.10)
             elif key == 's':
                 self.adjust_speed(0.90)
+            elif key == 'n':
+                self.skip_current_goal()
+            elif key == 'g':
+                self.go_to_garage()
             elif key == 'u':
                 self.trigger_undock()
             elif key == 'r':
@@ -307,8 +376,16 @@ class FrontierExplorerNode(Node):
             elif key == 'm':
                 self.save_map_snapshot()
 
+        # this timer also repeats an open [STUCK] question (no timeout: it only reminds)
+        if (self.state == State.ASKING and self._ask is not None
+                and time.monotonic() >= self._ask['next_reminder']):
+            self._ask_question()
+
     def reset_exploration(self):
         """Cancel active navigation, wipe history/blacklists, and restart exploration."""
+        if self._docking:
+            self.get_logger().info('[RESET] Docking is in progress - try again afterwards.')
+            return
         self.get_logger().info(
             '🔄 RESETTING: Clearing exploration memory and restarting from scratch...')
 
@@ -318,28 +395,44 @@ class FrontierExplorerNode(Node):
         self._goal_id += 1      # replies to the old goal are ignored from now on
         self._check_id += 1     # ... and to an old path check
 
-        # Reset speed to default
+        # Reset speed and goal tolerance (G tightens it) to default
         self.MAX_VEL_X = self.DEFAULT_VEL_X
+        self._goal_tol = (self.XY_GOAL_TOL, self.YAW_GOAL_TOL)
         self.set_controller_speed()
 
-        # Wipe all state variables so the next /map message starts fresh
+        # Wipe all state variables so the next /map message starts fresh. The garage
+        # pose is kept on purpose (see __init__).
         self._init_exploration_state()
-        if self.state != State.WAITING_START:
+        if self.state != State.WAITING_UNDOCK:
             self._set_state(State.IDLE)
 
     def toggle_pause(self):
         if self.state == State.PAUSED:
             self.get_logger().info('▶️ RESUMED: Exploration is active.')
-            self._set_state(self._resume_state)
+            self._watchdog.reset()            # paused time never counts as "stuck"
+            if self._resume_state == State.RETURNING_GARAGE:
+                self.go_to_garage()           # send the garage goal again
+            elif self._resume_state == State.ASKING and self._ask is not None:
+                self._set_state(State.ASKING)
+                self._ask_question()          # ask again
+            else:
+                self._set_state(self._resume_state)
             return
-        if self.state in (State.WAITING_START, State.DONE):
+        if self.state in (State.WAITING_UNDOCK, State.DONE):
             self.get_logger().info(f'[PAUSE] Nothing to pause (state: {self.state.value}).')
+            return
+        if self._docking:
+            self.get_logger().info('[PAUSE] Docking is in progress - it cannot be paused.')
             return
 
         self.get_logger().info('⏸️ PAUSED: Halting robot and freezing exploration.')
-        # a cancelled goal resumes as IDLE: the next /map re-plans (and heads home again
-        # if nothing is left)
-        self._resume_state = State.IDLE
+        # A cancelled frontier goal resumes as IDLE: the next /map re-plans (and heads home
+        # again if nothing is left). An open [STUCK] question and the drive to the garage
+        # resume as they were.
+        if self.state in (State.ASKING, State.RETURNING_GARAGE):
+            self._resume_state = self.state
+        else:
+            self._resume_state = State.IDLE
         self._check_id += 1     # drop a path check in progress
         self._path_queue = []
         self._set_state(State.PAUSED)
@@ -364,34 +457,20 @@ class FrontierExplorerNode(Node):
         self.set_controller_speed()
 
     # ---------------- start / docking ----------------
-    def start_exploration(self):
-        """D key: undock if needed, then start exploring."""
-        if self.state != State.WAITING_START:
-            self.get_logger().info('[START] Exploration is already running.')
-            return
-        if self.docked is False:
-            self.get_logger().info('[START] Robot is already undocked.')
-            self._begin_exploration()
-            return
-        self._undock(then_start=True)
-
     def _begin_exploration(self):
-        if self.state != State.WAITING_START:
+        if self.state != State.WAITING_UNDOCK:
             return
         self._set_state(State.IDLE)
         self.get_logger().info(
-            '🚀 [START] Exploration started - '
-            'the first frontier is selected on the next map update.')
+            '🚀 [START] Robot is undocked - exploration started '
+            '(the first frontier is selected on the next map update).')
 
     def trigger_undock(self):
-        """U key: undock only, exploration is not started."""
+        """U key: undock; exploration then starts by itself (see dock_status_callback)."""
         if self.docked is False:
             self.get_logger().info(
                 '[DOCK] Robot is not docked - nothing to undock.')
             return
-        self._undock(then_start=False)
-
-    def _undock(self, then_start):
         if self._undocking:
             self.get_logger().info('[DOCK] Undocking is already in progress.')
             return
@@ -408,37 +487,170 @@ class FrontierExplorerNode(Node):
             '🔌 [DOCK] Undocking - the robot will back off the charger...')
         self._undocking = True
         self.undock_client.send_goal_async(Undock.Goal()).add_done_callback(
-            lambda f: self._on_undock_response(f, then_start))
+            self._on_undock_response)
 
-    def _on_undock_response(self, future, then_start):
+    def _on_undock_response(self, future):
         handle = future.result()
         if not handle.accepted:
             self.get_logger().warn('[DOCK] Undock request was rejected.')
             self._undocking = False
             return
-        handle.get_result_async().add_done_callback(
-            lambda f: self._on_undock_result(f, then_start))
+        handle.get_result_async().add_done_callback(self._on_undock_result)
 
-    def _on_undock_result(self, future, then_start):
+    def _on_undock_result(self, future):
         self._undocking = False
         if future.result().status != GoalStatus.STATUS_SUCCEEDED:
             self.get_logger().warn(
-                '[DOCK] Undock did not finish successfully - press D to try again.')
+                '[DOCK] Undock did not finish successfully - press U to try again.')
             return
-
+        # exploration starts from dock_status_callback once /dock_status says undocked
         self.get_logger().info('[DOCK] Undock finished.')
-        if then_start:
-            self._begin_exploration()
 
     def dock_status_callback(self, msg):
         was_docked = self.docked
         self.docked = msg.is_docked
 
-        if self.docked and was_docked is not True and self.state == State.WAITING_START:
-            self.get_logger().warn(
-                '[DOCK] Robot is DOCKED. Press D to undock and start exploring.')
-        elif was_docked and not self.docked:
+        if self.state == State.WAITING_UNDOCK:
+            if not self.docked:
+                self._begin_exploration()
+            elif was_docked is not True:
+                self.get_logger().warn(
+                    '[DOCK] Robot is docked: undock first (scripts/real_robot_up.sh or '
+                    'press U). Exploration starts by itself once it is undocked.')
+        elif was_docked is True and not self.docked:
             self.get_logger().info('[DOCK] Robot is undocked.')
+        elif was_docked is False and self.docked:
+            self.get_logger().info('[DOCK] Robot is docked.')
+
+    # ---------------- garage (G) ----------------
+    def go_to_garage(self):
+        """G key: drop whatever is running, drive to the garage pose and dock there."""
+        if self.garage_pose is None:
+            self.get_logger().warn(
+                '[GARAGE] No garage pose yet - it is recorded when exploration starts.')
+            return
+        if self.docked:
+            self.get_logger().info('[GARAGE] Robot is already docked.')
+            return
+        if self._docking:
+            self.get_logger().info('[GARAGE] Docking is already in progress.')
+            return
+
+        # Drop everything that could still pick or drive to a frontier: a path check in
+        # progress (stale _check_id), an open [STUCK] question, and the current goal
+        # (stale _goal_id, so its "canceled" result is ignored).
+        self._check_id += 1
+        self._path_queue = []
+        self._ask = None
+        self._drop_goal()
+        self._resume_state = State.IDLE
+
+        # Nav2 normally stops within XY_GOAL_TOL and any heading of a frontier; the dock
+        # action needs the pose where the robot left the dock, so tighten it for this goal.
+        self._goal_tol = (self.GARAGE_XY_TOL, self.GARAGE_YAW_TOL)
+        self.set_controller_speed()
+
+        gx, gy, qz, qw = self.garage_pose
+        self.get_logger().info(
+            f'🏠 [GARAGE] Driving to the garage ({gx:.2f}, {gy:.2f}), then docking.')
+        self._set_state(State.RETURNING_GARAGE)
+        self.send_nav_goal(gx, gy, qz=qz, qw=qw, kind='garage')
+
+    def _dock(self):
+        """Call the Create 3 dock action; any failure ends the mission (no retry loop)."""
+        if not self.dock_client.server_is_ready():
+            self.get_logger().error(
+                '[GARAGE] Dock action server (/dock) not available - stopping here.')
+            self._set_state(State.DONE)
+            return
+        self.get_logger().info('🔌 [GARAGE] At the garage - docking...')
+        self._docking = True
+        self.dock_client.send_goal_async(Dock.Goal()).add_done_callback(
+            self._on_dock_response)
+
+    def _on_dock_response(self, future):
+        handle = future.result()
+        if not handle.accepted:
+            self._docking = False
+            self.get_logger().error('[GARAGE] Dock request was rejected - stopping here.')
+            self._set_state(State.DONE)
+            return
+        handle.get_result_async().add_done_callback(self._on_dock_result)
+
+    def _on_dock_result(self, future):
+        self._docking = False
+        try:
+            wrapped = future.result()
+            status, is_docked = wrapped.status, wrapped.result.is_docked
+        except Exception as e:
+            status, is_docked = f'no result ({e})', False
+        if status == GoalStatus.STATUS_SUCCEEDED and is_docked:
+            self.get_logger().info('✅ [GARAGE] Docked. Mission complete.')
+        else:
+            self.get_logger().error(
+                f'[GARAGE] Docking failed (status {status}, is_docked {is_docked}) - '
+                'stopping here. Dock by hand or press G to try again.')
+        self._set_state(State.DONE)
+
+    # ---------------- stuck goals (N / W / R) ----------------
+    def _on_stuck(self, reason):
+        """Stop a frontier goal that makes no progress and ask the operator what to do."""
+        gx, gy = self.current_goal
+        self._ask = {'goal': (gx, gy), 'reason': reason, 'next_reminder': 0.0}
+        # cancelling the goal makes Nav2 stop the robot (zero velocity); its result is
+        # ignored (stale _goal_id) because the answer decides what comes next
+        self._drop_goal()
+        self._set_state(State.ASKING)
+        if not sys.stdin.isatty():
+            # nobody can answer without a terminal: the only safe default is N
+            self.get_logger().warn(
+                f'[STUCK] goal ({gx:.2f}, {gy:.2f}) - no progress ({reason}). '
+                'No terminal to ask - taking N (next goal).')
+            self._answer_stuck('n')
+            return
+        self._ask_question()
+
+    def _ask_question(self):
+        """Print the [STUCK] question; _process_keys repeats it every STUCK_REMINDER_PERIOD."""
+        gx, gy = self._ask['goal']
+        self._ask['next_reminder'] = time.monotonic() + self.STUCK_REMINDER_PERIOD
+        self.get_logger().warn(
+            f"[STUCK] goal ({gx:.2f}, {gy:.2f}) - no progress ({self._ask['reason']}). "
+            '[R] keep trying to reach it  [N] next goal')
+
+    def _answer_stuck(self, key):
+        """Carry out the answer to the [STUCK] question: 'r' or 'n'."""
+        ask, self._ask = self._ask, None
+        if ask is None:
+            self._set_state(State.IDLE)
+            return
+        gx, gy = ask['goal']
+        if key == 'r':
+            # send_nav_goal resets the watchdog, so the goal gets a full new stuck window
+            self.get_logger().info(f'[STUCK] R: trying goal ({gx:.2f}, {gy:.2f}) again.')
+            self._set_state(State.NAVIGATING)
+            self.send_nav_goal(gx, gy, kind='frontier')
+            return
+        self.stuck_goals.append((gx, gy))
+        self.get_logger().info(
+            f'[STUCK] N: skipping goal ({gx:.2f}, {gy:.2f}) and every frontier '
+            f'within {self.STUCK_BLACKLIST_RADIUS:.1f} m of it.')
+        self._set_state(State.IDLE)
+
+    def skip_current_goal(self):
+        """N key outside a [STUCK] question: drop the frontier goal and blacklist its area."""
+        if (self.state != State.NAVIGATING or self.current_goal is None
+                or self.current_goal_kind != 'frontier'):
+            self.get_logger().info(
+                f'[SKIP] No frontier goal to skip (state: {self.state.value}).')
+            return
+        gx, gy = self.current_goal
+        self.stuck_goals.append((gx, gy))
+        self._drop_goal()
+        self.get_logger().info(
+            f'[SKIP] N: skipping goal ({gx:.2f}, {gy:.2f}) and every frontier within '
+            f'{self.STUCK_BLACKLIST_RADIUS:.1f} m of it.')
+        self._set_state(State.IDLE)
 
     # ---------------- goal visibility ----------------
     def scan_callback(self, msg):
@@ -448,9 +660,7 @@ class FrontierExplorerNode(Node):
     def _goal_in_frame(self, frame):
         gx, gy = self.current_goal
         t = self.tf_buffer.lookup_transform(frame, 'map', Time())
-        q = t.transform.rotation
-        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
-                         1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        yaw = yaw_from_quaternion(t.transform.rotation)
         c, s = math.cos(yaw), math.sin(yaw)
         return (c * gx - s * gy + t.transform.translation.x,
                 s * gx + c * gy + t.transform.translation.y)
@@ -673,10 +883,10 @@ class FrontierExplorerNode(Node):
         for n in names:
             if n.endswith('.xy_goal_tolerance'):
                 params.append(
-                    Parameter(n, Parameter.Type.DOUBLE, self.XY_GOAL_TOL))
+                    Parameter(n, Parameter.Type.DOUBLE, self._goal_tol[0]))
             elif n.endswith('.yaw_goal_tolerance'):
                 params.append(
-                    Parameter(n, Parameter.Type.DOUBLE, self.YAW_GOAL_TOL))
+                    Parameter(n, Parameter.Type.DOUBLE, self._goal_tol[1]))
 
         if not params:
             return
@@ -695,8 +905,10 @@ class FrontierExplorerNode(Node):
 
     # ---------------- frontier selection ----------------
     def is_blacklisted(self, x, y):
-        return any(math.hypot(x - fx, y - fy) < self.BLACKLIST_RADIUS
-                   for fx, fy in self.failed_goals)
+        return (any(math.hypot(x - fx, y - fy) < self.BLACKLIST_RADIUS
+                    for fx, fy in self.failed_goals)
+                or any(math.hypot(x - fx, y - fy) < self.STUCK_BLACKLIST_RADIUS
+                       for fx, fy in self.stuck_goals))
 
     def _costmap_callback(self, msg):
         self.latest_costmap = msg
@@ -725,10 +937,14 @@ class FrontierExplorerNode(Node):
 
     def map_callback(self, msg):
         self._last_map_msg = msg
-        if self.state == State.WAITING_START:
-            self.get_logger().info(
-                'Waiting for start: press D to undock and start exploring.',
-                throttle_duration_sec=15.0)
+        if self.state == State.WAITING_UNDOCK:
+            if self.docked:
+                self.get_logger().warn(
+                    'Robot is docked: undock first (scripts/real_robot_up.sh or press U).',
+                    throttle_duration_sec=15.0)
+            else:
+                self.get_logger().info(
+                    'Waiting for /dock_status before starting.', throttle_duration_sec=15.0)
             return
         if self.state == State.NAVIGATING:
             self.check_goal_still_needed(msg)
@@ -736,7 +952,7 @@ class FrontierExplorerNode(Node):
         if self.state == State.CHECKING_PATH:
             self._check_path_timeout()
             return
-        if self.state != State.IDLE:      # PAUSED, RETURNING_HOME, DONE
+        if self.state != State.IDLE:      # PAUSED, ASKING, RETURNING_*, DONE
             return
 
         try:
@@ -755,6 +971,11 @@ class FrontierExplorerNode(Node):
             )
             self.get_logger().info(
                 f'Recorded start position: ({self.start_pose[0]:.3f}, {self.start_pose[1]:.3f})')
+        if self.garage_pose is None:      # only once per run: R does not move the garage
+            self.garage_pose = self.start_pose
+            self.get_logger().info(
+                f'[GARAGE] Garage pose recorded at ({self.garage_pose[0]:.3f}, '
+                f'{self.garage_pose[1]:.3f}) - G drives back here and docks.')
 
         pose_dict = {'pose': {'position': {'x': tf.transform.translation.x,
                                            'y': tf.transform.translation.y}}}
@@ -775,7 +996,7 @@ class FrontierExplorerNode(Node):
         self._last_search = (grid_map, frontiers, goals_world, candidates)
         self.marker_pub.publish(frontier_markers(grid_map, frontiers, goals_world, candidates))
         if not candidates:
-            self._exploration_complete(msg)
+            self._exploration_complete(msg, self._no_candidates_reason(grid_map, len(frontiers)))
             return
 
         # rank by information gain against distance (3:2), not nearest-first
@@ -796,7 +1017,25 @@ class FrontierExplorerNode(Node):
                 for k in order[:3]))
         self._start_path_checks()
 
-    def _exploration_complete(self, msg):
+    def _no_candidates_reason(self, grid_map, reachable):
+        """Explain an empty search: no frontiers at all, all unreachable, or all blacklisted."""
+        # every frontier group big enough to count, reachable or not
+        labels, n = ndimage.label(frontier_mask(grid_map.grid))
+        sizes = np.bincount(labels.ravel())[1:] if n else np.array([])
+        total = int((sizes >= self.detector.min_frontier_size).sum())
+        if total == 0:
+            return 'no frontiers left on the map'
+        unreachable = total - reachable
+        parts = []
+        if unreachable:
+            parts.append(f'{unreachable} unreachable (no free path / blocked by the costmap)')
+        if reachable:
+            parts.append(f'{reachable} blacklisted (failed, skipped with N or visited '
+                         f'{self.MAX_REPEAT_GOALS}x)')
+        return f'{total} frontiers found, ' + ', '.join(parts)
+
+    def _exploration_complete(self, msg, reason):
+        self.get_logger().info(f'[DONE] Exploration finished: {reason}.')
         if msg is not None:
             self.save_exploration_map(msg)
         if self.start_pose is not None:
@@ -904,7 +1143,9 @@ class FrontierExplorerNode(Node):
             return
         self._unreachable_rounds = 0
         self.get_logger().warn('[PATH CHECK] Treating the remaining frontiers as unreachable.')
-        self._exploration_complete(self._last_map_msg)
+        self._exploration_complete(
+            self._last_map_msg,
+            f'Nav2 found no path to any frontier in {self.PATH_CHECK_MAX_ROUNDS} rounds')
 
     def _check_path_timeout(self):
         if self._check_started is None:
@@ -943,11 +1184,15 @@ class FrontierExplorerNode(Node):
         self._last_empty_check = None
         self._nav_recoveries = 0
         self._nav_log_time = 0.0
+        self._watchdog.reset()            # a new goal gets a fresh stuck window
 
-        label = 'start position' if kind == 'home' else 'frontier'
-        # a frontier goal was just logged as "Selected frontier ..."
-        log = self.get_logger().info if kind == 'home' else self.get_logger().debug
-        log(f'Navigating to {label}: ({x:.3f}, {y:.3f})')
+        # a frontier goal was just logged as "Selected frontier ...". Separate calls:
+        # rclpy refuses one call site logging at two severities.
+        if kind == 'frontier':
+            self.get_logger().debug(f'Navigating to frontier: ({x:.3f}, {y:.3f})')
+        else:
+            label = 'start position' if kind == 'home' else 'garage'
+            self.get_logger().info(f'Navigating to {label}: ({x:.3f}, {y:.3f})')
         self.marker_pub.publish(goal_markers(x, y, kind))
 
         self.nav_client.send_goal_async(
@@ -957,10 +1202,22 @@ class FrontierExplorerNode(Node):
             lambda f, gid=goal_id: self.goal_response_callback(f, gid))
 
     def _nav_feedback(self, feedback_msg, goal_id):
-        """Log Nav2 progress: every 5 s, and right away when Nav2 starts a recovery."""
+        """Watch for a stuck frontier goal; log progress every NAV_LOG_PERIOD and on recoveries."""
         if goal_id != self._goal_id:
             return
         fb = feedback_msg.feedback
+
+        # Stuck check, on every feedback message (cheap). Only for frontier goals, and not
+        # while a cancel is already on its way. Feedback poses are in the map frame.
+        if (self.state == State.NAVIGATING and self.current_goal_kind == 'frontier'
+                and not self._manual_cancel_requested):
+            p = fb.current_pose.pose
+            reason = self._watchdog.update(
+                time.monotonic(), (p.position.x, p.position.y), fb.number_of_recoveries)
+            if reason is not None:
+                self._on_stuck(reason)
+                return
+
         # Nav2 sends feedback ~80 times a second: leave right away unless we'll log it
         recovery = fb.number_of_recoveries > self._nav_recoveries
         now = time.monotonic()
@@ -984,8 +1241,9 @@ class FrontierExplorerNode(Node):
             return
 
         if not handle.accepted:
-            if self.current_goal_kind == 'home':
-                self.get_logger().warn('Nav2 rejected the return-to-start goal. Mission complete.')
+            if self.current_goal_kind in ('home', 'garage'):
+                self.get_logger().warn(
+                    f'Nav2 rejected the {self.current_goal_kind} goal. Mission complete.')
                 self._finish_goal(State.DONE)
             else:
                 self.get_logger().warn('Nav2 rejected the goal - blacklisting it.')
@@ -1006,18 +1264,29 @@ class FrontierExplorerNode(Node):
         if goal_id != self._goal_id:
             return
         home = self.current_goal_kind == 'home'
+        garage = self.current_goal_kind == 'garage'
         try:
             status = future.result().status
         except Exception as e:
             self.get_logger().error(
                 f'Could not retrieve navigation result: {e}')
-            self._finish_goal(State.DONE if home else State.IDLE)
+            self._finish_goal(State.DONE if home or garage else State.IDLE)
             return
 
         if status == GoalStatus.STATUS_CANCELED and self.state == State.PAUSED:
             self.get_logger().info('Robot stopped. Ready to resume when unpaused.')
-            # resume -> IDLE: the next /map re-plans, and heads home again if nothing is left
-            self._finish_goal(State.IDLE)
+            # resume -> IDLE: the next /map re-plans, and heads home again if nothing is
+            # left. A garage goal resumes as a garage goal (toggle_pause sends it again).
+            self._finish_goal(State.RETURNING_GARAGE if garage else State.IDLE)
+        elif garage:
+            if status == GoalStatus.STATUS_SUCCEEDED:
+                self.get_logger().info('[GARAGE] Reached the garage pose.')
+                self._finish_goal(State.RETURNING_GARAGE)
+                self._dock()
+            else:
+                self.get_logger().error(
+                    f'[GARAGE] Could not reach the garage (status {status}) - stopping here.')
+                self._finish_goal(State.DONE)
         elif home:
             if status == GoalStatus.STATUS_SUCCEEDED:
                 self.get_logger().info('Returned to start position! Mission complete.')
@@ -1049,6 +1318,15 @@ class FrontierExplorerNode(Node):
                 p[0] - self.trajectory[-1][0], p[1] - self.trajectory[-1][1]) > 0.05:
             self.trajectory.append(p)
 
+    def _robot_pose(self):
+        """Return the robot pose (x, y, yaw) in the map frame, or None without TF."""
+        try:
+            t = self.tf_buffer.lookup_transform('map', 'base_link', Time())
+        except Exception:
+            return None
+        return (t.transform.translation.x, t.transform.translation.y,
+                yaw_from_quaternion(t.transform.rotation))
+
     def save_map_snapshot(self):
         """Save the latest /map as a PNG on demand (M key), without stopping exploration."""
         if self._last_map_msg is None:
@@ -1058,16 +1336,7 @@ class FrontierExplorerNode(Node):
 
     def save_exploration_map(self, msg, prefix='explored_map'):
         try:
-            robot = None
-            try:
-                t = self.tf_buffer.lookup_transform('map', 'base_link', Time())
-                q = t.transform.rotation
-                yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
-                                 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-                robot = (t.transform.translation.x,
-                         t.transform.translation.y, yaw)
-            except Exception:
-                pass
+            robot = self._robot_pose()
 
             frontier_cells, rejected_cells, candidate_goals = [], [], []
             if self._last_search is not None:
@@ -1096,7 +1365,7 @@ class FrontierExplorerNode(Node):
                 robot=robot,
                 start=self.start_pose[:2] if self.start_pose else None,
                 trajectory=self.trajectory,
-                failed_goals=self.failed_goals,
+                failed_goals=self.failed_goals + self.stuck_goals,
                 frontier_cells=frontier_cells,
                 rejected_cells=rejected_cells,
                 candidate_goals=candidate_goals,

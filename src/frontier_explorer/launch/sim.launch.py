@@ -5,7 +5,8 @@ Simulation side: Gazebo + SLAM + Nav2 + RViz (the explorer runs separately).
     ros2 launch frontier_explorer sim.launch.py world:=warehouse   # TB4 built-in
     ros2 launch frontier_explorer sim.launch.py world:=office_cpr  # tb4_worlds/
 
-Then, in a second terminal (it waits for Nav2 by itself, press D to start):
+Then, in a second terminal (it waits for Nav2 by itself and starts once
+the robot is undocked; U undocks):
     ros2 run frontier_explorer explorer_node --ros-args -p use_sim_time:=true
 
 The simulator (sim_stack.launch.py) runs as its own process and its output goes to a

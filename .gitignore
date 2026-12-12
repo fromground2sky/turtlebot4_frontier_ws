@@ -16,7 +16,8 @@ __pycache__/
 
 # runtime output and recorded data
 tb4_worlds/
-frontier_maps/
+frontier_maps/*
+!frontier_maps/example_map.png
 rosbag/
 data/
 *.mcap

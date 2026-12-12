@@ -3,7 +3,11 @@
 Autonomous frontier-based exploration for TurtleBot 4 (ROS 2, Nav2, slam_toolbox).
 The robot picks the reachable frontier with the best gain/distance score (3:2), drives there, stops early when the
 frontier around a visible goal is already explored, returns to the start pose when
-nothing is left, and saves the final map as a PNG.
+nothing is left, and saves the final map as a PNG. On the real robot it asks the operator
+what to do when a goal can't be reached (e.g. behind a glass door the LiDAR sees through),
+and `G` drives it back to the dock.
+
+**Quick start:** see [RUNNING.md](RUNNING.md) for Gazebo and the real robot.
 
 ## How it works
 
@@ -12,7 +16,9 @@ nothing is left, and saves the final map as a PNG.
 3. **Check and navigate:** candidates are checked with the Nav2 planner (`compute_path_to_pose`) best score first; the first one with a path is sent to `navigate_to_pose`.
 4. **Visibility:** each `/scan` checks whether the goal is inside the FOV window and not blocked by an obstacle (LiDAR line of sight).
 5. **Goal check:** on every `/map` update, while the goal is visible, frontier cells around it are counted. If none are left, the goal is cancelled and a new frontier is selected.
-6. **Finish:** no frontiers left -> map PNG is saved -> robot returns to its start pose.
+6. **Stuck:** 1 Nav2 recovery, or less than 0.3 m of progress in 20 s, cancels the goal. The robot
+   waits for the operator: `R` keeps trying, `N` skips it (and blacklists 1 m around it).
+7. **Finish:** no frontiers left -> map PNG is saved -> robot returns to its start pose.
 
 ## Requirements
 
@@ -30,7 +36,7 @@ sudo apt install ros-$ROS_DISTRO-turtlebot4-simulator \
 ## Build
 
 ```bash
-cd ~/ros2_ws
+cd turtlebot4_frontier_ws
 colcon build --packages-select frontier_explorer --symlink-install
 source install/setup.bash
 ```
@@ -40,16 +46,16 @@ source install/setup.bash
 **Terminal 1** - Gazebo + SLAM + Nav2 + RViz (simulator logs go to a file, `sim_logs:=screen` shows them):
 
 ```bash
-source ~/ros2_ws/install/setup.bash
+source install/setup.bash
 ros2 launch frontier_explorer sim.launch.py                    # maze world
 ros2 launch frontier_explorer sim.launch.py world:=warehouse   # or another world
 ```
 
-**Terminal 2** - explorer. Start it any time: it waits for Nav2 by itself.
-Press `D` to undock and start (keys: SPACE pause, W/S speed, M map snapshot, R reset).
+**Terminal 2** - explorer. Start it any time: it waits for Nav2 and starts by itself once the
+robot is undocked (`U` undocks). Keys are listed under [Keyboard](#keyboard).
 
 ```bash
-source ~/ros2_ws/install/setup.bash
+source install/setup.bash
 ros2 run frontier_explorer explorer_node --ros-args -p use_sim_time:=true
 # detailed logs:
 ros2 run frontier_explorer explorer_node --ros-args -p use_sim_time:=true \
@@ -58,51 +64,57 @@ ros2 run frontier_explorer explorer_node --ros-args -p use_sim_time:=true \
 
 ## Run on the real TurtleBot 4
 
-Split: the robot (Raspberry Pi) runs its bringup and SLAM; the PC runs Nav2, RViz and the explorer.
-Nav2's MPPI controller is too heavy for the Pi: there it falls behind, turns in place and aborts.
-SLAM is light enough for the Pi and keeps `/map` and the `map -> odom` transform close to the LiDAR.
+Split: the robot (Raspberry Pi 4) runs only its bringup (base, LiDAR, `/dock`); the PC runs
+SLAM, Nav2, RViz and the explorer. Nav2's MPPI controller is too heavy for the Pi.
 
 ```
  TurtleBot 4 (RPi)                         PC
  ─────────────────                         ──────────────────────────────
- turtlebot4 bringup (base, LiDAR, /dock)   Nav2 (planner, MPPI, costmaps)
- slam_toolbox  -> /map, map->odom   =>     explorer_node
+ turtlebot4 bringup (base, LiDAR, /dock)   slam_toolbox, Nav2, RViz
+ discovery server                   =>     explorer_node
                                      <=    /cmd_vel
-                                           RViz
 ```
 
 **Before the first run**
 
-- Robot and PC on the same network, with the same `ROS_DOMAIN_ID` and `RMW_IMPLEMENTATION`.
-- If the robot uses the discovery server (TB4 setup), the PC must use it too
-  (`source /etc/turtlebot4_discovery/setup.bash`, or set `ROS_DISCOVERY_SERVER` and
-  `ROS_SUPER_CLIENT=True` as the TB4 user guide shows). Check with `ros2 topic list`: you must see `/scan`.
-- Sync the clocks (`chrony`/NTP) on both machines. Nav2 on the PC uses the robot's TF time stamps;
-  a skew of a few tenths of a second gives "extrapolation into the future" errors.
+- Robot and PC on the same network, same `ROS_DOMAIN_ID` and `RMW_IMPLEMENTATION`.
+- The PC uses the robot's discovery server: `ROS_DISCOVERY_SERVER=<robot-ip>:11811` and
+  `ROS_SUPER_CLIENT=True`. Check with `ros2 topic list`: you must see `/scan`.
+- Sync the clocks with `chrony` on both machines. A skew of a few tenths of a second gives
+  "extrapolation into the future" errors in Nav2.
+- Disable `unattended-upgrades` on the Pi: it restarts the TB4 services in the middle of a run.
 
-**Robot** (ssh into the Pi; the bringup service already runs the base and LiDAR):
+**PC, terminal 1** - `scripts/real_robot_up.sh` brings everything up in order: cleans stale
+Fast DDS state, asks before undocking, stops the OAK-D camera for this run (it saves power and
+CPU; it starts again on the next undock), starts SLAM, then Nav2, and waits until both are ready.
+Ctrl+C stops everything. Logs go to `~/tb4_bags/run_<time>_logs/`; `--record` also records a bag.
 
 ```bash
-ssh ubuntu@<robot-ip>
-ros2 launch turtlebot4_navigation slam.launch.py
+scripts/real_robot_up.sh [--record]        # robot IP from ROS_DISCOVERY_SERVER, or ROBOT_IP=...
 ```
 
-**PC, terminal 1** - Nav2 + RViz (no sim time):
+**Terminal 2** - RViz, **terminal 3** - explorer (it starts by itself, the robot is already undocked):
 
 ```bash
-source ~/ros2_ws/install/setup.bash
-ros2 launch frontier_explorer robot.launch.py
-```
-
-**PC, terminal 2** - explorer (waits for Nav2; press `D` to undock and start):
-
-```bash
-source ~/ros2_ws/install/setup.bash
+rviz2 -d gazibo_env/turtlebot4_slam_nav.rviz
 ros2 run frontier_explorer explorer_node
 ```
 
-If `/map` lags or the Pi is overloaded, stop SLAM on the robot and run it on the PC instead:
-`ros2 launch frontier_explorer robot.launch.py slam:=true` (then the robot only runs its bringup).
+Do not run extra `ros2` CLI commands while the robot drives: every new process hits the
+discovery server and can delay Nav2's messages.
+
+**Real-robot configs** (`src/frontier_explorer/config/`, used by `robot.launch.py`; override with
+`nav2_params:=` / `slam_params:=`), copies of the TB4 defaults with:
+
+| File | Change | Why |
+|---|---|---|
+| `slam_real.yaml` | `transform_timeout: 1.0` (was 0.2) | `map -> odom` lagged up to 0.8 s under PC load; goals aborted |
+| `nav2_real.yaml` | `RotationShimController` in front of MPPI | MPPI circled around goals 60-150 deg off |
+| | `vx_min: 0.0` (was -0.35) | the Create 3 refuses to reverse (no rear cliff sensors), MPPI got stuck |
+| | `batch_size: 1000`, `visualize: false` | the controller loop fell to 8 Hz on a laptop CPU |
+| | shim `rotate_to_heading_angular_vel: 0.5`, `angular_disengage_threshold: 0.1` | the Create 3 can't turn slower than ~0.27 rad/s; turns overshot |
+
+`robot.launch.py` alone starts Nav2 + RViz (`slam:=true` adds SLAM, `rviz:=false` leaves RViz out).
 
 ## Sandbox (no ROS needed)
 
@@ -121,6 +133,21 @@ Magenta ring = chosen goal (thin circle: 2.5 m gain area), green ring = what nea
 green/red circle = the 1 m goal check. Keys: `[` `]` gain weight, `C` costmap, `P` pin goal, `1-5` brush.
 More in `frontier_alg_research/README.md`.
 
+## Keyboard
+
+| Key | Action |
+|---|---|
+| SPACE | pause / resume |
+| W / S | speed +10 % / -10 % |
+| N | skip the current goal (blacklist its area, take the next one) |
+| G | go back to the garage (the pose where exploration first started) and dock |
+| U | undock (exploration then starts by itself) |
+| R | reset exploration (keeps the garage pose) |
+| M | save a map snapshot now |
+
+After a `[STUCK]` question the robot stands still until you answer: `R` = keep trying,
+`N` = next goal. Without a terminal it takes `N` by itself.
+
 ## Output
 
 The final map is saved to `./frontier_maps/explored_map_<timestamp>.png`, and `M` saves a
@@ -129,8 +156,10 @@ blue = driven path, green = start, red = robot, cyan = frontiers, yellow = candi
 magenta = current goal, magenta cross = failed goal).
 
 <img src="docs/explored_map_example.png" alt="Snapshot of a warehouse run" width="360">
+<img src="frontier_maps/example_map.png" alt="Snapshot of a real TurtleBot 4 run" width="260">
 
-*A snapshot (`M`) from a run in the warehouse world.*
+*Left: a snapshot (`M`) from a run in the warehouse world. Right: the real TurtleBot 4 in an
+office; the long rays at the bottom are LiDAR beams passing through a glass door.*
 
 ## Settings
 
@@ -163,11 +192,16 @@ Class constants in `explorer_node.py`:
 | `PATH_CHECK_MAX` | 10 | candidates checked with the Nav2 planner (`compute_path_to_pose`) per round, best score first |
 | `PATH_CHECK_TIMEOUT` | 10.0 s | planner silent this long -> select again |
 | `PATH_CHECK_MAX_ROUNDS` | 3 | rounds in a row without any path -> exploration complete |
+| `STUCK_MAX_RECOVERIES` | 1 | Nav2 recoveries on one goal before the robot asks the operator |
+| `STUCK_MIN_MOVE` / `STUCK_WINDOW` | 0.30 m / 20 s | less progress than this also counts as stuck |
+| `STUCK_BLACKLIST_RADIUS` | 1.0 m | area skipped around a goal the operator gave up (`N`) |
+| `STUCK_REMINDER_PERIOD` | 30 s | an unanswered `[STUCK]` question is repeated this often |
+| `GARAGE_XY_TOL` / `GARAGE_YAW_TOL` | 0.15 m / 0.35 rad | goal tolerance for the drive back to the dock |
 | `MAP_IMAGE_DIR` | `./frontier_maps` | output folder of the PNG |
 
 ## Notes
 
-- Hard-coded names: topics `/map`, `/scan`, action `navigate_to_pose`, frames `map` and `base_link`.
+- Hard-coded names: topics `/map`, `/scan`, `/dock_status`, actions `navigate_to_pose`, `/dock`, `/undock`, frames `map` and `base_link`.
   For a namespaced robot remap them, e.g. `-r /map:=/robot1/map -r /scan:=/robot1/scan`.
 - The goal check runs once per `/map` message, so its rate follows the map publish rate (`ros2 topic hz /map`).
 
@@ -179,11 +213,17 @@ frontier_explorer/
 ├── explorer_node.py   # exploration node, visibility and goal check
 ├── wave_front.py      # occupancy grid helpers, frontier detection and scoring
 ├── markers.py         # RViz MarkerArray (/explorer/markers)
+├── stuck.py           # progress watchdog (no ROS)
 └── map_image.py       # PNG export
 launch/
 ├── sim.launch.py      # Gazebo + SLAM + Nav2 + RViz
 ├── robot.launch.py    # real robot, PC side: Nav2 + RViz (slam:=true adds SLAM)
 └── sim_stack.launch.py
+config/
+├── nav2_real.yaml     # Nav2 for the real robot
+└── slam_real.yaml     # slam_toolbox for the real robot
+scripts/
+└── real_robot_up.sh   # real robot: SLAM + Nav2 in one terminal, camera off
 ```
 
 See the sandbox section above for `frontier_alg_research/`.
