@@ -2,7 +2,7 @@
 RViz markers for the explorer (published on /explorer/markers).
 
 Namespaces, so each layer can be switched on and off in the RViz MarkerArray display:
-  frontiers   frontier cells; cyan = candidate, grey = unreachable or blacklisted
+  frontiers   frontier cells; cyan = candidate, grey = blacklisted
   candidates  goal point of each candidate frontier (yellow spheres)
   goal        the goal Nav2 is driving to (magenta = frontier, green = home,
               orange = garage) + label

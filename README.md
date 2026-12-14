@@ -9,6 +9,10 @@ and `G` drives it back to the dock.
 
 **Quick start:** see [RUNNING.md](RUNNING.md) for Gazebo and the real robot.
 
+This is a learning project: I'm exploring robotics step by step, on a real TurtleBot 4 and in
+simulation. If you spot a mistake, know a better way, or have an idea, I'd be glad to hear it —
+see [Feedback and contact](#feedback-and-contact).
+
 ## How it works
 
 1. **Detect:** frontier detection on `/map` (`wave_front.py`); path costs avoid cells where the global costmap says the robot would touch an obstacle.
@@ -227,3 +231,16 @@ scripts/
 ```
 
 See the sandbox section above for `frontier_alg_research/`.
+
+## Feedback and contact
+
+Advice, corrections and questions are very welcome, whether it's about the exploration
+algorithm, the Nav2/SLAM tuning for the real robot, or ROS 2 practice in general.
+
+- Open an issue or a pull request on GitHub, or
+- write to me at **sosicslavko8@gmail.com**.
+
+Things I'd especially like input on:
+- detecting glass doors and other surfaces the LiDAR sees through;
+- handling stairs and drop-offs (beyond the Create 3 cliff sensors);
+- better frontier scoring than gain vs. distance.

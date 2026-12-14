@@ -18,7 +18,7 @@ FAILED = (200, 0, 200)
 FRONTIER = (0, 230, 255)
 REJECTED = (150, 150, 150)
 CANDIDATE_GOAL = (255, 215, 0)
-GOAL = {'frontier': (255, 0, 255), 'home': (0, 255, 50)}
+GOAL = {'frontier': (255, 0, 255), 'home': (0, 255, 50), 'garage': (255, 128, 0)}
 
 
 def save_map_png(path, grid, resolution, origin, robot=None, start=None,
@@ -37,7 +37,7 @@ def save_map_png(path, grid, resolution, origin, robot=None, start=None,
     failed_goals : iterable of (x, y)
     frontier_cells, rejected_cells : iterables of (x, y) cell centres (candidate / rejected)
     candidate_goals : iterable of (x, y), goal point of each candidate frontier
-    goal         : (x, y, kind) of the current goal ('frontier' or 'home'), or None
+    goal         : (x, y, kind) of the current goal ('frontier', 'home' or 'garage'), or None
     target_px    : the longer image side is scaled up to roughly this many pixels
     """
     from PIL import Image, ImageDraw  # ImportError here means Pillow is missing

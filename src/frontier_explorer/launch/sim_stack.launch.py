@@ -3,10 +3,11 @@ Simulator part only: Gazebo with the world, robot and dock, bridges, SLAM and Na
 
 sim.launch.py starts this in its own process and sends its output to a log
 file. Run it alone to see everything on screen:
-    ros2 launch frontier_explorer sim_stack.launch.py world:=office_cpr
+    ros2 launch frontier_explorer sim_stack.launch.py world:=warehouse
 
 world:= is a TB4 built-in world (maze, warehouse, depot), a file name from
-tb4_worlds/ (with or without .world/.sdf), or a full path to a world file.
+tb4_worlds/ (with or without .world/.sdf; a local, untracked folder for your own
+worlds), or a full path to a world file.
 """
 
 import os

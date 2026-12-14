@@ -93,7 +93,7 @@ class FrontierExplorerNode(Node):
     FRONTIER_CHECK_CONFIRMATIONS = 4
     FRONTIER_CHECK_INTERVAL = 2.0     # s (ROS time) at least between two counted empty checks
 
-    # Reachability (#17): block cells where the global costmap says the robot body would
+    # Reachability: block cells where the global costmap says the robot body would
     # touch an obstacle (99 = inscribed, 100 = lethal), including live LiDAR obstacles.
     USE_COSTMAP = True
     COSTMAP_TOPIC = '/global_costmap/costmap'
@@ -101,7 +101,7 @@ class FrontierExplorerNode(Node):
     COSTMAP_MAX_AGE = 5.0     # s - an older costmap is ignored (search on /map only)
     START_CLEARANCE = 0.25    # m - never blocked around the robot, so it can leave a wall
 
-    # Path check (#15): ask the Nav2 planner before committing to a frontier, in order
+    # Path check: ask the Nav2 planner before committing to a frontier, in order
     PATH_CHECK_MAX = 10           # candidates checked per selection round
     PATH_CHECK_TIMEOUT = 10.0     # s - planner silent this long -> give up the round
     PATH_CHECK_MAX_ROUNDS = 3     # rounds in a row with no path -> treat as finished
@@ -238,7 +238,7 @@ class FrontierExplorerNode(Node):
         self._check_rank = 0
         self._unreachable_rounds = 0
 
-        self.stuck_goals = []             # (x, y) skipped with N/W: STUCK_BLACKLIST_RADIUS
+        self.stuck_goals = []             # (x, y) skipped with N: STUCK_BLACKLIST_RADIUS
         self._ask = None                  # pending [STUCK] question (see _on_stuck)
 
         self.current_goal = None
@@ -592,7 +592,7 @@ class FrontierExplorerNode(Node):
                 'stopping here. Dock by hand or press G to try again.')
         self._set_state(State.DONE)
 
-    # ---------------- stuck goals (N / W / R) ----------------
+    # ---------------- stuck goals (N / R) ----------------
     def _on_stuck(self, reason):
         """Stop a frontier goal that makes no progress and ask the operator what to do."""
         gx, gy = self.current_goal
@@ -991,8 +991,9 @@ class FrontierExplorerNode(Node):
             f'[TIMING] find_frontiers: {search_ms:.1f} ms on a '
             f'{grid_map.width}x{grid_map.height} map, {len(frontiers)} frontiers')
 
+        # find_frontiers returns reachable groups only, so just drop the blacklisted ones
         candidates = [i for i in range(len(frontiers))
-                      if math.isfinite(path_costs[i]) and not self.is_blacklisted(*goals_world[i])]
+                      if not self.is_blacklisted(*goals_world[i])]
         self._last_search = (grid_map, frontiers, goals_world, candidates)
         self.marker_pub.publish(frontier_markers(grid_map, frontiers, goals_world, candidates))
         if not candidates:
@@ -1054,7 +1055,7 @@ class FrontierExplorerNode(Node):
         if not self.planner_client.server_is_ready():
             self.get_logger().warn(
                 'Nav2 planner (compute_path_to_pose) not available - '
-                'sending the closest frontier without a path check.',
+                'sending the best-ranked frontier without a path check.',
                 throttle_duration_sec=30.0)
             (x, y), cost_m, gain = self._path_queue[0]
             self._path_queue = []

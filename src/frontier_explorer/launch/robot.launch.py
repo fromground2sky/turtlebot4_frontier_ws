@@ -1,11 +1,11 @@
 """
 Real TurtleBot 4, PC side: Nav2 + RViz, SLAM optional (the explorer runs separately).
 
-SLAM runs on the robot by default (ros2 launch turtlebot4_navigation slam.launch.py on the
-Raspberry Pi); Nav2 runs here, because MPPI is too heavy for the Pi.
-Run it on the PC (same ROS_DOMAIN_ID, RMW and discovery setup as the robot):
-    ros2 launch frontier_explorer robot.launch.py
-    ros2 launch frontier_explorer robot.launch.py slam:=true    # SLAM on the PC as well
+The usual way is scripts/real_robot_up.sh (see RUNNING.md): it starts SLAM on the PC itself
+and then this file with rviz:=false. Nav2 runs on the PC because MPPI is too heavy for the Pi.
+Run it alone on the PC (same ROS_DOMAIN_ID, RMW and discovery setup as the robot):
+    ros2 launch frontier_explorer robot.launch.py   # Nav2 + RViz (SLAM elsewhere)
+    ros2 launch frontier_explorer robot.launch.py slam:=true     # SLAM here as well
     ros2 launch frontier_explorer robot.launch.py rviz:=false
 
 Then, in a second terminal (it waits for Nav2 by itself and starts once

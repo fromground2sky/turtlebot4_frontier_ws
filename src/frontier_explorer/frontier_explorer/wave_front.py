@@ -152,16 +152,6 @@ class OccupancyGridMap:
     def is_in_bounds(self, x, y):
         return 0 <= x < self.width and 0 <= y < self.height
 
-    def get_state(self, x, y):
-        return self.grid[y, x]
-
-    def get_neighbors(self, x, y):
-        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1),
-                       (-1, -1), (-1, 1), (1, -1), (1, 1)):
-            nx, ny = x + dx, y + dy
-            if self.is_in_bounds(nx, ny):
-                yield nx, ny
-
     def get_neighbors_4(self, x, y):
         for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             nx, ny = x + dx, y + dy
@@ -193,19 +183,8 @@ class Frontier:
     def __init__(self):
         self.cells = []
 
-    def add_cell(self, x, y):
-        self.cells.append((x, y))
-
     def get_size(self):
         return len(self.cells)
-
-    def get_centroid(self):
-        if not self.cells:
-            return None
-        cells_array = np.array(self.cells)
-        mean = np.mean(cells_array, axis=0)
-        idx = np.argmin(np.linalg.norm(cells_array - mean, axis=1))
-        return self.cells[idx]
 
 
 class WavefrontDetector:
@@ -215,11 +194,6 @@ class WavefrontDetector:
         # with a blocked mask, this disk around the robot is never blocked, so a robot
         # that drifted into the inscribed zone (next to a wall) can still leave it
         self.start_clearance_m = start_clearance_m
-
-    def is_frontier_cell(self, grid_map, x, y) -> bool:
-        if grid_map.get_state(x, y) != 0:
-            return False
-        return any(grid_map.get_state(nx, ny) == -1 for nx, ny in grid_map.get_neighbors(x, y))
 
     def find_frontiers(self, grid_map, robot_state, blocked=None):
         """

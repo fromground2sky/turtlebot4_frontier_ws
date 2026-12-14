@@ -3,7 +3,7 @@ Simulation side: Gazebo + SLAM + Nav2 + RViz (the explorer runs separately).
 
     ros2 launch frontier_explorer sim.launch.py                    # TB4 maze
     ros2 launch frontier_explorer sim.launch.py world:=warehouse   # TB4 built-in
-    ros2 launch frontier_explorer sim.launch.py world:=office_cpr  # tb4_worlds/
+    ros2 launch frontier_explorer sim.launch.py world:=my_world    # tb4_worlds/my_world.sdf
 
 Then, in a second terminal (it waits for Nav2 by itself and starts once
 the robot is undocked; U undocks):

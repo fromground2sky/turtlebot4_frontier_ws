@@ -19,7 +19,7 @@ count as the goal's gain; the green/red one (1 m) is the goal check done while d
 What you see:
 
 - **pink**: free cells inside the inflated zone (robot radius 0.19 m), like the Nav2 costmap's cost >= 99
-- **cyan / orange**: frontier cells, reachable / unreachable (clusters of 10+ cells)
+- **cyan**: frontier cells the robot can reach (clusters of 10+ cells)
 - **numbered dots**: candidate goals, ranked by `score = w * gain/max - (1 - w) * cost/max` (grey after rank 10, which the node would not check with the planner)
 - **magenta ring**: the chosen goal, with its 2.5 m gain circle. **Green ring**: what nearest-first would choose.
 - **goal check circle** (1 m): green = a frontier of 10+ cells is left, the robot keeps driving; red = the node would cancel. Pin the goal (P), reveal the area around it, and watch it flip.

@@ -4,7 +4,7 @@ Frontier explorer sandbox: draw an occupancy grid and watch the explorer decide.
 It runs the ROS node's own algorithm (src/frontier_explorer/frontier_explorer/wave_front.py,
 imported, not copied) on the map you draw, live after every edit:
   - costmap   occupied cells grown by the robot radius are blocked (Nav2 cost >= 99)
-  - frontiers cyan = candidate (reachable), orange = unreachable
+  - frontiers cyan = candidate (only reachable groups are found)
   - ranking   score = w * gain/max - (1 - w) * cost/max, numbers = rank by score
   - goals     magenta ring = chosen goal, green ring = what nearest-first would choose
   - goal check is a frontier of 10+ cells left within 1 m of the goal? KEEP / CANCEL
