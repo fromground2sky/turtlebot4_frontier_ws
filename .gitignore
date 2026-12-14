@@ -15,7 +15,9 @@ __pycache__/
 .idea/
 
 # runtime output and recorded data
-tb4_worlds/
+tb4_worlds/*
+!tb4_worlds/hallway_loop.sdf
+!tb4_worlds/hallway_loop_gen.py
 frontier_maps/*
 !frontier_maps/example_map.png
 rosbag/

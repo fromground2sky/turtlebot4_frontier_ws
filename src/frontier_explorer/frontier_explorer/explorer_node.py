@@ -943,8 +943,11 @@ class FrontierExplorerNode(Node):
                     'Robot is docked: undock first (scripts/real_robot_up.sh or press U).',
                     throttle_duration_sec=15.0)
             else:
-                self.get_logger().info(
-                    'Waiting for /dock_status before starting.', throttle_duration_sec=15.0)
+                self.get_logger().warn(
+                    'Waiting for /dock_status before starting. If this does not end, the '
+                    'explorer cannot see the robot or simulator: check that this terminal '
+                    'and the robot/simulator use the same ROS_DOMAIN_ID and discovery '
+                    'setup (ROS_DISCOVERY_SERVER).', throttle_duration_sec=15.0)
             return
         if self.state == State.NAVIGATING:
             self.check_goal_still_needed(msg)
@@ -1376,7 +1379,26 @@ class FrontierExplorerNode(Node):
             self.get_logger().error(f'Could not save map image: {e}')
 
 
+def _use_sim_discovery(argv):
+    """
+    Drop the real robot's discovery server when running against the simulator.
+
+    ~/.bashrc points every terminal at the robot's Fast DDS Discovery Server, but
+    sim.launch.py removes it for the simulator. With the two set differently, discovery
+    is only partial (Nav2 may be found while /dock_status is not), so a node started with
+    use_sim_time:=true uses the same plain discovery as the simulator. This must run
+    before rclpy.init(), when the DDS participant reads the environment.
+    """
+    if not any(a.replace(' ', '').lower() == 'use_sim_time:=true' for a in argv):
+        return
+    dropped = [v for v in ('ROS_DISCOVERY_SERVER', 'ROS_SUPER_CLIENT') if os.environ.pop(v, None)]
+    if dropped:
+        print(f'[SIM] use_sim_time:=true - ignoring {", ".join(dropped)} '
+              '(the simulator runs without the robot discovery server).', flush=True)
+
+
 def main(args=None):
+    _use_sim_discovery(sys.argv if args is None else args)
     rclpy.init(args=args)
     node = FrontierExplorerNode()
     try:

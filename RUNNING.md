@@ -17,12 +17,23 @@ ros2 launch frontier_explorer sim.launch.py                    # maze world
 ros2 launch frontier_explorer sim.launch.py world:=warehouse   # another TB4 world
 ```
 
+The simulation uses the same Nav2 and SLAM configs as the real robot (`nav2_real.yaml`,
+`slam_real.yaml`; override them with `nav2_params:=` / `slam_params:=`). It also uses the `lite`
+robot model, which is the same base, LiDAR and dock without the OAK-D camera. Rendering the
+camera on integrated graphics slowed Gazebo to about 8 % of real time, and the real runs keep the
+camera off anyway. Add `model:=standard` if you need the camera.
+
 **Terminal 2:** the explorer. It waits for Nav2. The simulated robot starts on its dock, so press
 **U** to undock; exploration then starts by itself.
 
 ```bash
 ros2 run frontier_explorer explorer_node --ros-args -p use_sim_time:=true
 ```
+
+If `ROS_DISCOVERY_SERVER` is set for the real robot (in `~/.bashrc`), both commands ignore it in
+simulation: `sim.launch.py` removes it, and so does the explorer when started with
+`use_sim_time:=true`. Other `ros2` commands in a simulation terminal (`ros2 topic list`, a
+separate `rviz2`) need `unset ROS_DISCOVERY_SERVER ROS_SUPER_CLIENT` first.
 
 ## Real TurtleBot 4
 

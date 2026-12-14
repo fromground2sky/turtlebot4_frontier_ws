@@ -27,7 +27,8 @@ from launch_ros.actions import Node
 
 # see sim_stack.launch.py: works with --symlink-install, otherwise pass rviz_config:=
 WS_DIR = Path(os.path.realpath(__file__)).parents[3]
-STACK_ARGS = ('world', 'worlds_dir', 'model', 'x', 'y', 'z', 'yaw')
+CONFIG_DIR = WS_DIR / 'src' / 'frontier_explorer' / 'config'
+STACK_ARGS = ('world', 'worlds_dir', 'model', 'nav2_params', 'slam_params', 'x', 'y', 'z', 'yaw')
 
 
 def start_sim_stack(context):
@@ -48,7 +49,12 @@ def generate_launch_description():
         DeclareLaunchArgument('world', default_value='maze',
                               description='TB4 world, tb4_worlds/ file name, or a path'),
         DeclareLaunchArgument('worlds_dir', default_value=str(WS_DIR / 'tb4_worlds')),
-        DeclareLaunchArgument('model', default_value='standard', choices=['standard', 'lite']),
+        # lite = no OAK-D camera: rendering it in Gazebo slowed the sim to ~8 % real time on
+        # integrated graphics, and the real-robot runs keep the camera off anyway
+        DeclareLaunchArgument('model', default_value='lite', choices=['standard', 'lite']),
+        # same Nav2 / SLAM configs as the real robot (src/frontier_explorer/config/)
+        DeclareLaunchArgument('nav2_params', default_value=str(CONFIG_DIR / 'nav2_real.yaml')),
+        DeclareLaunchArgument('slam_params', default_value=str(CONFIG_DIR / 'slam_real.yaml')),
         DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument(
             'rviz_config',

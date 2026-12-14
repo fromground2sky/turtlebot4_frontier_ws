@@ -13,6 +13,24 @@ This is a learning project: I'm exploring robotics step by step, on a real Turtl
 simulation. If you spot a mistake, know a better way, or have an idea, I'd be glad to hear it —
 see [Feedback and contact](#feedback-and-contact).
 
+## In action
+
+**Simulation (Gazebo + RViz, `hallway_loop` world)**
+
+<p align="left">
+  <img src="docs/hallway_loop/gazebo_hallway_loop.png" alt="TurtleBot 4 in the hallway_loop world in Gazebo" height="300">
+  <img src="docs/hallway_loop/rviz_hallway_loop.png" alt="The explorer's map, frontiers and goal in RViz" height="300">
+</p>
+
+*Left: the TurtleBot 4 in Gazebo in the `hallway_loop` world, with steps (orange), a ramp
+(blue) and glass office doors. Right: the same run in RViz. The SLAM map is grey/black, the
+frontiers cyan, candidate goals yellow, the chosen goal magenta, and the Nav2 path green.*
+
+**Real TurtleBot 4**
+
+<!-- real robot photo / GIF goes here: docs/real_robot.gif -->
+*Photo and video of the real robot exploring: coming soon.*
+
 ## How it works
 
 1. **Detect:** frontier detection on `/map` (`wave_front.py`); path costs avoid cells where the global costmap says the robot would touch an obstacle.
@@ -231,6 +249,13 @@ scripts/
 ```
 
 See the sandbox section above for `frontier_alg_research/`.
+
+## Current challenge: glass doors, a ramp and steps
+
+I'm now working on `hallway_loop`, a world I built to recreate in simulation what the real robot
+struggled with: glass doors the LiDAR sees through, and level changes it can't see (a ramp and
+steps). [docs/hallway_loop/](docs/hallway_loop/README.md) has a top view, explains why it's
+hard and how to run it, and how to share your result.
 
 ## Feedback and contact
 

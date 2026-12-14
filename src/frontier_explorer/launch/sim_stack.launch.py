@@ -30,6 +30,7 @@ from launch_ros.actions import Node
 # With --symlink-install this file resolves to src/frontier_explorer/launch/, so the
 # workspace root is three levels up. Without it, pass worlds_dir:= and rviz_config:=.
 WS_DIR = Path(os.path.realpath(__file__)).parents[3]
+CONFIG_DIR = WS_DIR / 'src' / 'frontier_explorer' / 'config'
 
 # Gazebo Harmonic needs these world systems; Gazebo Classic .world files don't have them.
 # The robot model brings its own Sensors/IMU systems.
@@ -148,6 +149,10 @@ def launch_gazebo(context):
             launch_arguments=[
                 ('namespace', ''), ('rviz', 'false'), ('use_sim_time', 'true'),
                 ('model', model), ('slam', 'true'), ('nav2', 'true'),
+                # not arguments of turtlebot4_spawn: they are inherited by the slam.launch.py
+                # ('params') and nav2.launch.py ('params_file') it includes
+                ('params', LaunchConfiguration('slam_params')),
+                ('params_file', LaunchConfiguration('nav2_params')),
                 ('x', LaunchConfiguration('x')), ('y', LaunchConfiguration('y')),
                 ('z', LaunchConfiguration('z')), ('yaw', LaunchConfiguration('yaw'))]),
     ]
@@ -158,7 +163,12 @@ def generate_launch_description():
         DeclareLaunchArgument('world', default_value='maze',
                               description='TB4 world, tb4_worlds/ file name, or a path'),
         DeclareLaunchArgument('worlds_dir', default_value=str(WS_DIR / 'tb4_worlds')),
-        DeclareLaunchArgument('model', default_value='standard', choices=['standard', 'lite']),
+        # lite = no OAK-D camera: rendering it in Gazebo slowed the sim to ~8 % real time on
+        # integrated graphics, and the real-robot runs keep the camera off anyway
+        DeclareLaunchArgument('model', default_value='lite', choices=['standard', 'lite']),
+        # same Nav2 / SLAM configs as the real robot (src/frontier_explorer/config/)
+        DeclareLaunchArgument('nav2_params', default_value=str(CONFIG_DIR / 'nav2_real.yaml')),
+        DeclareLaunchArgument('slam_params', default_value=str(CONFIG_DIR / 'slam_real.yaml')),
     ]
     args += [DeclareLaunchArgument(p, default_value='0.0', description=f'robot spawn {p}')
              for p in ('x', 'y', 'z', 'yaw')]
